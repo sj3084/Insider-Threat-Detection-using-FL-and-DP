@@ -1,0 +1,6 @@
+Recommended clip_norm: 0.0252
+All measurements: 60
+Min: 0.0182
+Median: 0.0252
+Mean: 0.0247
+Max: 0.0318

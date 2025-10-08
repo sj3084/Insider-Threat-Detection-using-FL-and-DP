@@ -1,348 +1,119 @@
-# client.py
-import argparse
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader
-import flwr as fl
-from sklearn.metrics import precision_score, recall_score, f1_score, roc_auc_score
+from flwr.client import NumPyClient
+from flwr.common import NDArrays
+import numpy as np
+from typing import Dict, Tuple
 
-from utils import load_client_data
-from model import TabularMLP
-
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-
-class FLClient(fl.client.NumPyClient):
-    """Flower client for PyTorch model."""
-
-    def __init__(self, model, train_loader, test_loader, device, loss_fn):
+class FLClient(NumPyClient):
+    def __init__(self, model, train_loader, test_loader, device, class_weights=None):
         self.model = model.to(device)
         self.train_loader = train_loader
         self.test_loader = test_loader
         self.device = device
-        self.loss_fn = loss_fn
-
-    def get_parameters(self, config=None):
-        return [val.cpu().numpy() for _, val in self.model.state_dict().items()]
-
-    def set_parameters(self, parameters):
+        self.class_weights = class_weights
+        
+        # For measuring gradient norms
+        self.gradient_norms = []
+        
+    def get_parameters(self, config: Dict[str, any]) -> NDArrays:
+        """Return model parameters as a list of NumPy ndarrays."""
+        return [val.cpu().numpy() for val in self.model.state_dict().values()]
+    
+    def set_parameters(self, parameters: NDArrays) -> None:
+        """Set model parameters from a list of NumPy ndarrays."""
         params_dict = zip(self.model.state_dict().keys(), parameters)
         state_dict = {k: torch.tensor(v) for k, v in params_dict}
         self.model.load_state_dict(state_dict, strict=True)
-
-    def fit(self, parameters, config):
+    
+    def fit(self, parameters: NDArrays, config: Dict[str, any]) -> Tuple[NDArrays, int, Dict]:
+        """Train the model and return updated parameters."""
         self.set_parameters(parameters)
+        
+        # Get hyperparameters from config
+        lr = config.get("lr", 1e-3)
+        local_epochs = config.get("local_epochs", 1)
+        measure_gradients = config.get("measure_gradients", False)
+        
+        # Setup loss function with class weights
+        if self.class_weights is not None:
+            weights = torch.tensor(self.class_weights, dtype=torch.float32).to(self.device)
+            criterion = nn.CrossEntropyLoss(weight=weights)
+        else:
+            criterion = nn.CrossEntropyLoss()
+        
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr)
+        
         self.model.train()
-        lr = float(config.get("lr", 1e-3))
-        local_epochs = int(config.get("local_epochs", 1))
-        optimizer = optim.Adam(self.model.parameters(), lr=lr)
-
-        total_loss, total_correct, total_samples = 0.0, 0, 0
-
-        for _ in range(local_epochs):
-            for X, y in self.train_loader:
-                X, y = X.to(self.device), y.to(self.device)
-                optimizer.zero_grad()
-                out = self.model(X)
-                loss = self.loss_fn(out, y)
-                loss.backward()
-                optimizer.step()
-
-                total_loss += loss.item() * X.size(0)
-                total_correct += (out.argmax(dim=1) == y).sum().item()
-                total_samples += X.size(0)
-
-        avg_loss = total_loss / total_samples
-        accuracy = total_correct / total_samples
-
-        return self.get_parameters(), total_samples, {"loss": avg_loss, "accuracy": accuracy}
-
-    def evaluate(self, parameters, config):
-        self.set_parameters(parameters)
-        self.model.eval()
-        loss, correct, n = 0.0, 0, 0
-
-        all_preds, all_labels, all_probs = [], [], []
-
-        with torch.no_grad():
-            for X, y in self.test_loader:
-                X, y = X.to(self.device), y.to(self.device)
-                out = self.model(X)
-                batch_loss = self.loss_fn(out, y).item()
-                loss += batch_loss * y.size(0)
-
-                probs = torch.softmax(out, dim=1)[:, 1]  # probability for class 1
-                preds = out.argmax(dim=1)
-
-                all_preds.extend(preds.cpu().numpy())
-                all_labels.extend(y.cpu().numpy())
-                all_probs.extend(probs.cpu().numpy())
-
-                correct += (preds == y).sum().item()
-                n += y.size(0)
-
-        # ✅ Compute metrics
-        accuracy = correct / n
-        precision = precision_score(all_labels, all_preds, zero_division=0)
-        recall = recall_score(all_labels, all_preds, zero_division=0)
-        f1 = f1_score(all_labels, all_preds, zero_division=0)
-        try:
-            auc = roc_auc_score(all_labels, all_probs)
-        except ValueError:
-            auc = 0.0  # if only one class present
-
-        metrics = {
-            "accuracy": accuracy,
-            "precision": precision,
-            "recall": recall,
-            "f1": f1,
-            "auc": auc,
-        }
-
-        return float(loss / n), n, metrics
-
-
-def start_client(csv_path, server_address="127.0.0.1:8080", batch_size=32, local_epochs=1):
-    train_ds, test_ds, scaler, in_dim = load_client_data(csv_path)
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    test_loader = DataLoader(test_ds, batch_size=batch_size)
-
-    output_dim = 2  # ✅ FIX: binary classification only
-    loss_fn = nn.CrossEntropyLoss()
-
-    model = TabularMLP(input_dim=in_dim, output_dim=output_dim)
-
-    client = FLClient(model, train_loader, test_loader, DEVICE, loss_fn)
-    fl.client.start_numpy_client(server_address=server_address, client=client)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True)
-    parser.add_argument("--server", default="127.0.0.1:8080")
-    parser.add_argument("--batch_size", type=int, default=32)
-    parser.add_argument("--local_epochs", type=int, default=1)
-    args = parser.parse_args()
-    start_client(args.data, args.server, args.batch_size, args.local_epochs)
-
-
-"""
-# client.py
-import argparse
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader
-import flwr as fl
-
-from utils import load_client_data
-from model import TabularMLP
-
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-
-class FLClient(fl.client.NumPyClient):
-    #Flower client for PyTorch model.
-
-    def __init__(self, model, train_loader, test_loader, device, loss_fn):
-        self.model = model.to(device)
-        self.train_loader = train_loader
-        self.test_loader = test_loader
-        self.device = device
-        self.loss_fn = loss_fn
-
-    def get_parameters(self, config=None):
-        return [val.cpu().numpy() for _, val in self.model.state_dict().items()]
-
-    def set_parameters(self, parameters):
-        params_dict = zip(self.model.state_dict().keys(), parameters)
-        state_dict = {k: torch.tensor(v) for k, v in params_dict}
-        self.model.load_state_dict(state_dict, strict=True)
-
-    def fit(self, parameters, config):
-        self.set_parameters(parameters)
-        self.model.train()
-        lr = float(config.get("lr", 1e-3))
-        local_epochs = int(config.get("local_epochs", 1))
-        optimizer = optim.Adam(self.model.parameters(), lr=lr)
-
-        total_loss, total_correct, total_samples = 0.0, 0, 0
-
-        for _ in range(local_epochs):
-            for X, y in self.train_loader:
-                X, y = X.to(self.device), y.to(self.device)
-                optimizer.zero_grad()
-                out = self.model(X)
-                loss = self.loss_fn(out, y)
-                loss.backward()
-                optimizer.step()
-
-                total_loss += loss.item() * X.size(0)
-                total_correct += (out.argmax(dim=1) == y).sum().item()
-                total_samples += X.size(0)
-
-        avg_loss = total_loss / total_samples
-        accuracy = total_correct / total_samples
-
-        return self.get_parameters(), total_samples, {"loss": avg_loss, "accuracy": accuracy}
-
-    def evaluate(self, parameters, config):
-        self.set_parameters(parameters)
-        self.model.eval()
-        loss, correct, n = 0.0, 0, 0
-
-        with torch.no_grad():
-            for X, y in self.test_loader:
-                X, y = X.to(self.device), y.to(self.device)
-                out = self.model(X)
-                batch_loss = self.loss_fn(out, y).item()
-                loss += batch_loss * y.size(0)  # ✅ FIX: weight loss by batch size
-                pred = out.argmax(dim=1)
-                correct += (pred == y).sum().item()
-                n += y.size(0)
-
-        metrics = {"accuracy": correct / n}
-        return float(loss / n), n, metrics  # ✅ FIX: return average loss
-
-
-def start_client(csv_path, server_address="127.0.0.1:8080", batch_size=32, local_epochs=1):
-    train_ds, test_ds, scaler, in_dim = load_client_data(csv_path)
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    test_loader = DataLoader(test_ds, batch_size=batch_size)
-
-    output_dim = 2  # ✅ FIX: binary classification only
-    loss_fn = nn.CrossEntropyLoss()
-
-    model = TabularMLP(input_dim=in_dim, output_dim=output_dim)
-
-    client = FLClient(model, train_loader, test_loader, DEVICE, loss_fn)
-    fl.client.start_numpy_client(server_address=server_address, client=client)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True)
-    parser.add_argument("--server", default="127.0.0.1:8080")
-    parser.add_argument("--batch_size", type=int, default=32)
-    parser.add_argument("--local_epochs", type=int, default=1)
-    args = parser.parse_args()
-    start_client(args.data, args.server, args.batch_size, args.local_epochs)
-"""
-
-"""
-# client.py
-import argparse
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader
-
-import flwr as fl
-from utils import load_client_data
-from model import TabularMLP
-
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-class FLClient(fl.client.NumPyClient):
-    #Flower client for PyTorch model.
-
-    def __init__(self, model, train_loader, test_loader, device, loss_fn):
-        self.model = model.to(device)
-        self.train_loader = train_loader
-        self.test_loader = test_loader
-        self.device = device
-        self.loss_fn = loss_fn
-
-    def get_parameters(self, config=None):
-        return [val.cpu().numpy() for _, val in self.model.state_dict().items()]
-
-    def set_parameters(self, parameters):
-        params_dict = zip(self.model.state_dict().keys(), parameters)
-        state_dict = {k: torch.tensor(v) for k, v in params_dict}
-        self.model.load_state_dict(state_dict, strict=True)
-
-    def fit(self, parameters, config):
-        self.set_parameters(parameters)
-        self.model.train()
-        lr = float(config.get("lr", 1e-3))
-        local_epochs = int(config.get("local_epochs", 1))
-        optimizer = optim.Adam(self.model.parameters(), lr=lr)
-
         total_loss = 0.0
-        total_correct = 0
-        total_samples = 0
-
-        for _ in range(local_epochs):
-            for X, y in self.train_loader:
+        num_batches = 0
+        
+        for epoch in range(local_epochs):
+            for batch_idx, (X, y) in enumerate(self.train_loader):
                 X, y = X.to(self.device), y.to(self.device)
+                
                 optimizer.zero_grad()
-                out = self.model(X)
-                loss = self.loss_fn(out, y)
+                outputs = self.model(X)
+                loss = criterion(outputs, y)
                 loss.backward()
                 optimizer.step()
-
-                # accumulate metrics
-                total_loss += loss.item() * X.size(0)
-                total_correct += (out.argmax(dim=1) == y).sum().item()
-                total_samples += X.size(0)
-
-        avg_loss = total_loss / total_samples
-        accuracy = total_correct / total_samples
-
-        # Return weights, number of samples, and metrics
-        return self.get_parameters(), total_samples, {"loss": avg_loss, "accuracy": accuracy}
-
-
-    def evaluate(self, parameters, config):
+                
+                total_loss += loss.item()
+                num_batches += 1
+        
+        # Get updated parameters
+        updated_params = self.get_parameters(config={})
+        
+        # Prepare metrics dictionary
+        avg_loss = total_loss / num_batches if num_batches > 0 else 0.0
+        num_examples = len(self.train_loader.dataset)
+        metrics = {"train_loss": avg_loss}
+        
+        # Measure gradient norm (difference between old and new parameters)
+        if measure_gradients:
+            gradient_norm = self._compute_update_norm(parameters, updated_params)
+            self.gradient_norms.append(gradient_norm)
+            metrics["gradient_norm"] = float(gradient_norm)  # Add to metrics for server
+            print(f"  📊 Gradient L2 Norm: {gradient_norm:.4f}")
+        
+        return updated_params, num_examples, metrics
+    
+    def evaluate(self, parameters: NDArrays, config: Dict[str, any]) -> Tuple[float, int, Dict]:
+        """Evaluate the model on the test set."""
         self.set_parameters(parameters)
+        
+        # Setup loss function with class weights
+        if self.class_weights is not None:
+            weights = torch.tensor(self.class_weights, dtype=torch.float32).to(self.device)
+            criterion = nn.CrossEntropyLoss(weight=weights)
+        else:
+            criterion = nn.CrossEntropyLoss()
+        
         self.model.eval()
-        loss = 0.0
+        total_loss = 0.0
         correct = 0
-        n = 0
+        total = 0
+        
         with torch.no_grad():
             for X, y in self.test_loader:
                 X, y = X.to(self.device), y.to(self.device)
-                out = self.model(X)
-                loss += self.loss_fn(out, y).item() if isinstance(self.loss_fn, nn.CrossEntropyLoss) else float(self.loss_fn(out, y))
-                if isinstance(self.loss_fn, nn.CrossEntropyLoss):
-                    pred = out.argmax(dim=1)
-                    correct += (pred == y).sum().item()
-                n += y.size(0)
-        metrics = {"accuracy": correct / n} if isinstance(self.loss_fn, nn.CrossEntropyLoss) else {}
-        return float(loss), n, metrics
-
-def start_client(csv_path, server_address="127.0.0.1:8080", batch_size=32, local_epochs=1):
-    train_ds, test_ds, scaler, in_dim = load_client_data(csv_path)
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    test_loader = DataLoader(test_ds, batch_size=batch_size)
-
-    # --- Determine classification vs regression ---
-    sample_y = torch.cat([y.unsqueeze(0) for _, y in train_ds][:10])
-    is_classification = torch.all(sample_y == sample_y.long())
-
-    if is_classification:
-        all_labels = torch.cat([y.unsqueeze(0) for _, y in train_ds])
-        output_dim = int(all_labels.max().item() + 1)
-        loss_fn = nn.CrossEntropyLoss()
-    else:
-        output_dim = 1
-        loss_fn = nn.MSELoss()
-
-    # --- Initialize model ---
-    model = TabularMLP(input_dim=in_dim, output_dim=output_dim)
-
-    # --- Start Flower client ---
-    client = FLClient(model, train_loader, test_loader, DEVICE, loss_fn)
-    fl.client.start_numpy_client(server_address=server_address, client=client)  # Still compatible, avoids TypeError
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True)
-    parser.add_argument("--server", default="127.0.0.1:8080")
-    parser.add_argument("--batch_size", type=int, default=32)
-    parser.add_argument("--local_epochs", type=int, default=1)
-    args = parser.parse_args()
-    start_client(args.data, args.server, args.batch_size, args.local_epochs)
-
-"""
+                outputs = self.model(X)
+                loss = criterion(outputs, y)
+                
+                total_loss += loss.item()
+                _, predicted = torch.max(outputs.data, 1)
+                total += y.size(0)
+                correct += (predicted == y).sum().item()
+        
+        avg_loss = total_loss / len(self.test_loader) if len(self.test_loader) > 0 else 0.0
+        accuracy = correct / total if total > 0 else 0.0
+        
+        return avg_loss, total, {"accuracy": accuracy}
+    
+    def _compute_update_norm(self, old_params: NDArrays, new_params: NDArrays) -> float:
+        """Compute the L2 norm of the update (difference between old and new parameters)."""
+        squared_norm = 0.0
+        for old, new in zip(old_params, new_params):
+            diff = new - old
+            squared_norm += np.sum(diff ** 2)
+        return np.sqrt(squared_norm)

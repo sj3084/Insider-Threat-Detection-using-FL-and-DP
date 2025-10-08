@@ -1,0 +1,7 @@
+Metric,Value
+Loss,0.3521
+Accuracy,0.96
+Precision,0.8571
+Recall,0.8571
+F1-Score,0.8571
+Auc,0.9734

@@ -1,0 +1,5 @@
+partition,size,non_malicious,malicious,malicious_ratio
+1,250,232,18,0.072
+2,250,232,18,0.072
+3,250,233,17,0.068
+4,250,233,17,0.068
